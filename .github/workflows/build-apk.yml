@@ -1,0 +1,215 @@
+name: Build signed Fire TV APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Validate installer PowerShell syntax
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $parseErrors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path 'tools/Instalar-Permanente.ps1').Path,
+            [ref]$tokens,
+            [ref]$parseErrors
+          ) | Out-Null
+          if ($parseErrors.Count -gt 0) {
+            foreach ($errorItem in $parseErrors) {
+              Write-Host "::error file=tools/Instalar-Permanente.ps1,line=$($errorItem.Extent.StartLineNumber)::$($errorItem.Message)"
+            }
+            exit 1
+          }
+          Write-Host 'PowerShell installer syntax validated.'
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+
+      - name: Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Check source and unit tests
+        run: gradle --no-daemon :app:testDebugUnitTest
+
+      - name: Check permanent signing secrets
+        id: signing
+        shell: bash
+        env:
+          STORED_KEY: ${{ secrets.PROXY_KEYSTORE_B64 }}
+          STORED_PASSWORD: ${{ secrets.PROXY_KEYSTORE_PASSWORD }}
+          STORED_CERT: ${{ secrets.PROXY_SIGNER_SHA256 }}
+        run: |
+          set -euo pipefail
+          if test -n "$STORED_KEY" && test -n "$STORED_PASSWORD" && test -n "$STORED_CERT"; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Assinatura ainda nao configurada. Nenhum APK debug sera publicado. Execute o instalador de assinatura unica."
+          fi
+
+      - name: Restore private keystore
+        if: steps.signing.outputs.ready == 'true'
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.PROXY_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 "$RUNNER_TEMP/proxy-signing"
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/proxy-signing/permanent.p12"
+          chmod 600 "$RUNNER_TEMP/proxy-signing/permanent.p12"
+          test "$(wc -c < "$RUNNER_TEMP/proxy-signing/permanent.p12")" -ge 1024
+
+      - name: Build permanently signed release and migration APKs
+        if: steps.signing.outputs.ready == 'true'
+        shell: bash
+        env:
+          PROXY_KEYSTORE_PASSWORD: ${{ secrets.PROXY_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          export PROXY_KEYSTORE_FILE="$RUNNER_TEMP/proxy-signing/permanent.p12"
+          gradle --no-daemon :app:assembleRelease :app:assembleMigration
+          test -s app/build/outputs/apk/release/app-release.apk
+          test -s app/build/outputs/apk/migration/app-migration.apk
+
+      - name: Verify signature of both APKs
+        if: steps.signing.outputs.ready == 'true'
+        shell: bash
+        env:
+          EXPECTED_CERT: ${{ secrets.PROXY_SIGNER_SHA256 }}
+        run: |
+          set -euo pipefail
+          apksigner="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+          test -x "$apksigner"
+          expected="$(printf '%s' "$EXPECTED_CERT" | tr '[:upper:]' '[:lower:]' | tr -d ':[:space:]')"
+          test "${#expected}" -eq 64
+          for path in \
+            app/build/outputs/apk/release/app-release.apk \
+            app/build/outputs/apk/migration/app-migration.apk; do
+            "$apksigner" verify --min-sdk-version 22 --print-certs "$path" > "$RUNNER_TEMP/signature-verification.txt"
+            # apksigner antigo usa 'Signer #1'; build-tools recentes usam 'V2 Signer'.
+            # Extrair somente o valor do certificado, independentemente do prefixo.
+            actual="$(awk '/certificate SHA-256 digest:/ {
+              sub(/^.*certificate SHA-256 digest:[[:space:]]*/, "")
+              gsub(/[^[:xdigit:]]/, "")
+              print tolower($0)
+              exit
+            }' "$RUNNER_TEMP/signature-verification.txt")"
+            if test "${#actual}" -ne 64 || test "$actual" != "$expected"; then
+              echo "::error::O APK nao corresponde ao certificado da chave permanente (ou o digest nao foi encontrado). Publicacao bloqueada."
+              exit 1
+            fi
+          done
+          echo "Certificado de assinatura permanente confirmado nos dois APKs."
+
+      - name: Package verified APKs and SHA-256
+        if: steps.signing.outputs.ready == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk dist/ProxyToggleFireTV-v1.2.1.apk
+          cp app/build/outputs/apk/migration/app-migration.apk dist/ProxyToggleFireTV-v1.2.1-migration.apk
+          cd dist
+          sha256sum ProxyToggleFireTV-v1.2.1.apk > ProxyToggleFireTV-v1.2.1.apk.sha256
+          sha256sum ProxyToggleFireTV-v1.2.1-migration.apk > ProxyToggleFireTV-v1.2.1-migration.apk.sha256
+          sha256sum -c ProxyToggleFireTV-v1.2.1.apk.sha256
+          sha256sum -c ProxyToggleFireTV-v1.2.1-migration.apk.sha256
+
+      - name: Remove signing key from runner filesystem
+        if: always() && steps.signing.outputs.ready == 'true'
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/proxy-signing/permanent.p12"
+
+      - name: Upload signed APKs
+        if: steps.signing.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProxyToggleFireTV-v1.2.1-signed
+          path: dist/*
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Preserve one anonymous public commit
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git config user.name "Project Maintainer"
+          git config user.email "maintainer@users.noreply.github.com"
+          git checkout --orphan public-snapshot
+          git rm -r --cached . >/dev/null
+          sed -i 's/[[:blank:]]*$//' README.md
+          git add -A
+          git diff --cached --check
+          test "$(git ls-files | wc -l)" -ge 10
+          git commit -m "Public snapshot: permanent APK signing 1.2.1"
+          test "$(git rev-list --count HEAD)" -eq 1
+          echo "SAFE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          git push --force-with-lease="refs/heads/main:$GITHUB_SHA" \
+            origin HEAD:refs/heads/main
+
+      - name: Publish only verified permanently signed APKs
+        if: steps.signing.outputs.ready == 'true' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          tag="v1.2.1-build.${RUN_NUMBER}"
+          gh release create "$tag" dist/* \
+            --repo "$GH_REPO" \
+            --target "$SAFE_SHA" \
+            --prerelease \
+            --latest=false \
+            --title "Proxy Toggle 1.2.1 - assinatura permanente" \
+            --notes 'APK principal com assinatura persistente. APK migration apenas para restaurar perfis antigos durante a troca unica de assinatura; depois instalar o APK principal. Nunca instalar a variante migration em uso normal.'
+
+      - name: Delete obsolete debug releases after publishing
+        if: steps.signing.outputs.ready == 'true' && github.ref == 'refs/heads/main' && success()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          for tag in v1.2.0-build.9 v1.1.0-clean.1; do
+            gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1 || continue
+            gh release delete "$tag" --repo "$GH_REPO" --yes --cleanup-tag
+          done
+          gh api "repos/$GH_REPO/actions/runs?per_page=100" --jq '.workflow_runs[].id' |
+          while IFS= read -r run_id; do
+            test -n "$run_id" || continue
+            if test "$run_id" != "$GITHUB_RUN_ID"; then
+              gh api -X DELETE "repos/$GH_REPO/actions/runs/$run_id"
+            fi
+          done

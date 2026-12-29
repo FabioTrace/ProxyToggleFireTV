@@ -1,0 +1,18 @@
+# Project outputs and local configuration
+.gradle/
+.idea/
+**/build/
+local.properties
+*.iml
+*.log
+*.apk
+*.aab
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+.env
+.env.*
+!.env.example
+dist/
